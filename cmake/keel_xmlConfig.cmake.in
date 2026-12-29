@@ -1,0 +1,10 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(keel)
+
+include("${CMAKE_CURRENT_LIST_DIR}/keel_xmlTargets.cmake")
+if(TARGET keel::keel_xml AND NOT TARGET keel::xml)
+    add_library(keel::xml ALIAS keel::keel_xml)
+endif()
+check_required_components(keel_xml)
