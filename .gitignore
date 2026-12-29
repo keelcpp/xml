@@ -3,3 +3,5 @@ build-*/
 cmake-build-*/
 .cache/
 compile_commands.json
+__pycache__/
+*.py[cod]

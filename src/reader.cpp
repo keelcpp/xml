@@ -43,38 +43,163 @@ namespace {
            cp == 0xB7u || (cp >= 0x0300u && cp <= 0x036Fu) || (cp >= 0x203Fu && cp <= 0x2040u);
 }
 
-[[nodiscard]] bool validate_xml_name(StringRef name, bool namespace_mode) noexcept {
+[[nodiscard]] bool validate_xml_name(StringRef name, bool namespace_mode, bool ascii_only = false) noexcept {
     if (name.empty()) return false;
+    if (ascii_only) {
+        for (usize i = 0u; i < name.size(); ++i) {
+            if (as<u8>(name[i]) >= 0x80u) return false;
+        }
+    } else if (!utf8_validate(name)) {
+        return false;
+    }
     usize pos = 0u;
-    if (!utf8_validate(name)) return false;
     usize colon_count = 0u;
-    usize colon_pos = 0u;
-    bool first = true;
+    bool expect_start = true;
     while (pos < name.size()) {
         const u8 b = as<u8>(name[pos]);
         u32 cp = 0u;
         if (b < 0x80u) {
             cp = as<u32>(b);
-            if (cp == ':') {
-                ++colon_count;
-                colon_pos = pos;
-            }
             ++pos;
         } else {
             cp = utf8_decode_next(name, pos);
         }
-        if (first) {
+        if (namespace_mode && cp == ':') {
+            if (expect_start || colon_count > 0u || pos >= name.size()) {
+                return false;
+            }
+            ++colon_count;
+            expect_start = true;
+            continue;
+        }
+        if (expect_start) {
             if (!is_name_start_cp(cp)) return false;
-            first = false;
+            expect_start = false;
         } else {
             if (!is_name_char_cp(cp)) return false;
         }
     }
-    if (namespace_mode) {
-        if (colon_count > 1u) return false;
-        if (colon_count == 1u && (colon_pos == 0u || colon_pos + 1u >= name.size())) return false;
+    return !expect_start;
+}
+
+[[nodiscard]] constexpr bool is_ascii_alpha(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+[[nodiscard]] constexpr bool is_enc_name_char(char c) noexcept {
+    return is_ascii_alpha(c) || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+}
+
+[[nodiscard]] constexpr bool consume_decl_ws(StringRef s, usize& p) noexcept {
+    const usize start = p;
+    while (p < s.size() && is_xml_ws(s[p])) {
+        ++p;
     }
+    return p > start;
+}
+
+[[nodiscard]] constexpr bool parse_decl_eq_quoted(StringRef s, usize& p, StringRef& out_val) noexcept {
+    keel::discard(consume_decl_ws(s, p));
+    if (p >= s.size() || s[p] != '=') return false;
+    ++p;
+    keel::discard(consume_decl_ws(s, p));
+    if (p >= s.size() || (s[p] != '"' && s[p] != '\'')) return false;
+    const char q = s[p++];
+    const usize q_end = s.find(q, p);
+    if (q_end == kInvalidIndex) return false;
+    out_val = s.substr(p, q_end - p);
+    p = q_end + 1u;
     return true;
+}
+
+// Validates W3C XML 1.0 5e §2.8 `[23] XMLDecl ::= '<?xml' VersionInfo EncodingDecl? SDDecl? S? '?>'`.
+[[nodiscard]] XmlErrorCode validate_xml_declaration_data(
+    StringRef data,
+    bool had_leading_ws,
+    bool had_utf8_bom,
+    bool& out_ascii_only
+) noexcept {
+    if (!had_leading_ws || data.empty()) return XmlErrorCode::InvalidSyntax;
+    usize p = 0u;
+
+    // 1. Mandatory `VersionInfo`: `version` Eq ('1.' [0-9]+)
+    if (!data.substr(p).starts_with("version")) return XmlErrorCode::InvalidSyntax;
+    p += 7u;
+    StringRef ver{};
+    if (!parse_decl_eq_quoted(data, p, ver)) return XmlErrorCode::InvalidSyntax;
+    if (ver.size() < 3u || ver[0] != '1' || ver[1] != '.') return XmlErrorCode::InvalidSyntax;
+    for (usize i = 2u; i < ver.size(); ++i) {
+        if (ver[i] < '0' || ver[i] > '9') return XmlErrorCode::InvalidSyntax;
+    }
+
+    bool had_sep = consume_decl_ws(data, p);
+    if (p == data.size()) return XmlErrorCode::Ok;
+    if (!had_sep) return XmlErrorCode::InvalidSyntax;
+
+    // 2. Optional `EncodingDecl`: `encoding` Eq (`[A-Za-z] ([A-Za-z0-9._] | '-')*`)
+    if (data.substr(p).starts_with("encoding")) {
+        p += 8u;
+        StringRef enc{};
+        if (!parse_decl_eq_quoted(data, p, enc)) return XmlErrorCode::InvalidSyntax;
+        if (enc.empty() || !is_ascii_alpha(enc[0])) return XmlErrorCode::InvalidSyntax;
+        for (usize i = 1u; i < enc.size(); ++i) {
+            if (!is_enc_name_char(enc[i])) return XmlErrorCode::InvalidSyntax;
+        }
+        if (enc.equals_ignore_ascii_case("UTF-8")) {
+            // Native UTF-8
+        } else if (enc.equals_ignore_ascii_case("US-ASCII") ||
+                   enc.equals_ignore_ascii_case("ASCII") ||
+                   enc.equals_ignore_ascii_case("ISO-646-US") ||
+                   enc.equals_ignore_ascii_case("ANSI_X3.4-1968")) {
+            if (had_utf8_bom) return XmlErrorCode::UnsupportedEncoding;
+            out_ascii_only = true;
+        } else {
+            return XmlErrorCode::UnsupportedEncoding;
+        }
+
+        had_sep = consume_decl_ws(data, p);
+        if (p == data.size()) return XmlErrorCode::Ok;
+        if (!had_sep) return XmlErrorCode::InvalidSyntax;
+    }
+
+    // 3. Optional `SDDecl`: `standalone` Eq ('yes' | 'no')
+    if (data.substr(p).starts_with("standalone")) {
+        p += 10u;
+        StringRef sd{};
+        if (!parse_decl_eq_quoted(data, p, sd)) return XmlErrorCode::InvalidSyntax;
+        if (sd != "yes" && sd != "no") return XmlErrorCode::InvalidSyntax;
+        keel::discard(consume_decl_ws(data, p));
+    }
+
+    return (p == data.size()) ? XmlErrorCode::Ok : XmlErrorCode::InvalidSyntax;
+}
+
+// Strict XML 1.0 §4.1 `[66] CharRef ::= '&#' [0-9]+ ';' | '&#x' [0-9a-fA-F]+ ';'` (tolerant to arbitrarily many leading zeros).
+[[nodiscard]] constexpr bool parse_xml_char_ref(StringRef ent, u32& out_cp) noexcept {
+    if (ent.size() < 2u || ent[0] != '#') return false;
+    u64 acc = 0u;
+    if (ent[1] == 'x') {
+        if (ent.size() < 3u) return false;
+        for (usize i = 2u; i < ent.size(); ++i) {
+            const char c = ent[i];
+            u32 nib = 0u;
+            if (c >= '0' && c <= '9') nib = as<u32>(c - '0');
+            else if (c >= 'a' && c <= 'f') nib = as<u32>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') nib = as<u32>(c - 'A' + 10);
+            else return false;
+            acc = (acc << 4u) | as<u64>(nib);
+            if (acc > 0x10FFFFULL) return false;
+        }
+    } else {
+        for (usize i = 1u; i < ent.size(); ++i) {
+            const char c = ent[i];
+            if (c < '0' || c > '9') return false;
+            acc = acc * 10u + as<u64>(c - '0');
+            if (acc > 0x10FFFFULL) return false;
+        }
+    }
+    out_cp = as<u32>(acc);
+    return is_valid_xml_char(out_cp);
 }
 
 [[nodiscard]] StringRef copy_to_arena(Arena& arena, StringRef s) {
@@ -125,6 +250,8 @@ struct ReaderState {
     bool last_base_was_cr = false;
     bool stream_eof = false;
     bool checked_initial = false;
+    bool had_utf8_bom = false;
+    bool ascii_only = false;
     bool allow_xml_decl = true;
     bool saw_root = false;
     bool root_closed = false;
@@ -345,6 +472,56 @@ struct ReaderState {
         return false;
     }
 
+    // Validates raw non-escaped XML content (Comment, CDATA, PI) against XML 1.0 Char rules & normalizes `\r\n`/`\r` -> `\n`.
+    [[nodiscard]] Result<StringRef, XmlError> validate_and_normalize_raw(usize slice_rel_offset, StringRef raw, bool emit_copy) {
+        if (raw.empty()) return StringRef{};
+        bool has_cr = false;
+        for (usize i = 0u; i < raw.size(); ++i) {
+            const u8 b = as<u8>(raw[i]);
+            if (b < 0x20u) {
+                if (b != 0x09u && b != 0x0Au && b != 0x0Du) {
+                    return err_at(XmlErrorCode::InvalidSyntax, slice_rel_offset + i);
+                }
+                if (b == 0x0Du) has_cr = true;
+            } else if (ascii_only && b >= 0x80u) {
+                return err_at(XmlErrorCode::InvalidUtf8, slice_rel_offset + i);
+            }
+        }
+        if (!ascii_only) {
+            if (options.validate_utf8 && !utf8_validate(raw)) {
+                return err_at(XmlErrorCode::InvalidUtf8, slice_rel_offset);
+            }
+            usize p = 0u;
+            while (p < raw.size()) {
+                const u8 b = as<u8>(raw[p]);
+                if (b < 0x80u) {
+                    ++p;
+                } else {
+                    const usize cp_off = p;
+                    const u32 cp = utf8_decode_next(raw, p);
+                    if (!is_valid_xml_char(cp)) {
+                        return err_at(XmlErrorCode::InvalidSyntax, slice_rel_offset + cp_off);
+                    }
+                }
+            }
+        }
+        if (!emit_copy) return StringRef{};
+        if (!has_cr) {
+            return in_memory ? raw : copy_to_arena(event_arena, raw);
+        }
+        char* buf = event_arena.alloc_array<char>(raw.size());
+        usize n = 0u;
+        for (usize k = 0u; k < raw.size(); ++k) {
+            if (raw[k] == '\r') {
+                if (k + 1u < raw.size() && raw[k + 1u] == '\n') ++k;
+                buf[n++] = '\n';
+            } else {
+                buf[n++] = raw[k];
+            }
+        }
+        return StringRef(buf, n);
+    }
+
     // Validates UTF-8 & XML 1.0 characters and unescapes entities + normalizes line endings.
     [[nodiscard]] Result<StringRef, XmlError> unescape_slice(usize slice_rel_offset, StringRef raw, bool is_attr) {
         if (raw.empty()) return StringRef{};
@@ -359,6 +536,8 @@ struct ReaderState {
                 if (b == 0x0Du || is_attr) {
                     needs_transform = true;
                 }
+            } else if (ascii_only && b >= 0x80u) {
+                return err_at(XmlErrorCode::InvalidUtf8, slice_rel_offset + i);
             } else if (b == '&') {
                 needs_transform = true;
             } else if (is_attr && b == '<') {
@@ -366,12 +545,12 @@ struct ReaderState {
             }
         }
 
-        if (options.validate_utf8 && !utf8_validate(raw)) {
+        if (!ascii_only && options.validate_utf8 && !utf8_validate(raw)) {
             return err_at(XmlErrorCode::InvalidUtf8, slice_rel_offset);
         }
 
         // Reject forbidden non-characters U+FFFE / U+FFFF even in unescaped UTF-8.
-        {
+        if (!ascii_only) {
             usize p = 0u;
             while (p < raw.size()) {
                 const u8 b = as<u8>(raw[p]);
@@ -430,33 +609,20 @@ struct ReaderState {
             } else if (ent == "apos") {
                 out[out_len++] = '\'';
             } else if (ent[0] == '#') {
-                u64 cp64 = 0u;
-                if (ent.size() >= 2u && (ent[1] == 'x' || ent[1] == 'X')) {
-                    const StringRef hex = ent.substr(2u);
-                    if (hex.empty() || hex[0] == '+' || hex[0] == '-') {
-                        return err_at(XmlErrorCode::InvalidCharRef, slice_rel_offset + i);
-                    }
-                    const auto pr = parse_u64(hex, 16);
-                    if (pr.is_err()) return err_at(XmlErrorCode::InvalidCharRef, slice_rel_offset + i);
-                    cp64 = pr.value();
-                } else {
-                    const StringRef dec_s = ent.substr(1u);
-                    if (dec_s.empty() || dec_s[0] == '+' || dec_s[0] == '-') {
-                        return err_at(XmlErrorCode::InvalidCharRef, slice_rel_offset + i);
-                    }
-                    const auto pr = parse_u64(dec_s, 10);
-                    if (pr.is_err()) return err_at(XmlErrorCode::InvalidCharRef, slice_rel_offset + i);
-                    cp64 = pr.value();
-                }
-                if (cp64 > 0x10FFFFULL || !is_valid_xml_char(as<u32>(cp64))) {
+                u32 cp = 0u;
+                if (!parse_xml_char_ref(ent, cp)) {
                     return err_at(XmlErrorCode::InvalidCharRef, slice_rel_offset + i);
                 }
                 char u8_tmp[4]{};
-                const usize u8_n = utf8_encode(as<u32>(cp64), MutStringRef(u8_tmp, sizeof(u8_tmp)));
+                const usize u8_n = utf8_encode(cp, MutStringRef(u8_tmp, sizeof(u8_tmp)));
                 for (usize k = 0u; k < u8_n; ++k) {
                     out[out_len++] = u8_tmp[k];
                 }
             } else {
+                if (!validate_xml_name(ent, options.resolve_namespaces, ascii_only) ||
+                    (options.resolve_namespaces && ent.find(':') != kInvalidIndex)) {
+                    return err_at(XmlErrorCode::InvalidName, slice_rel_offset + i + 1u);
+                }
                 return err_at(XmlErrorCode::InvalidEntity, slice_rel_offset + i);
             }
             i = semi;
@@ -536,14 +702,38 @@ Result<XmlEvent, XmlError> XmlReader::next() {
         if (st.in_memory && st.mem_input.size() > st.options.max_input_bytes) {
             return st.err_at(XmlErrorCode::MaxSizeExceeded, 0u);
         }
-        const auto av = st.ensure_avail(3u);
+        const auto av = st.ensure_avail(4u);
         if (av.is_err()) return av.error();
         const StringRef win = st.active_window();
+        if (win.size() >= 4u) {
+            const u8 b0 = as<u8>(win[0]);
+            const u8 b1 = as<u8>(win[1]);
+            const u8 b2 = as<u8>(win[2]);
+            const u8 b3 = as<u8>(win[3]);
+            // UTF-32 BOM / signature, UTF-16 without BOM (`00 3C` / `3C 00`), or EBCDIC `<?xml` (`4C 6F A7 94`)
+            if ((b0 == 0x00u && b1 == 0x00u && b2 == 0xFEu && b3 == 0xFFu) ||
+                (b0 == 0xFFu && b1 == 0xFEu && b2 == 0x00u && b3 == 0x00u) ||
+                (b0 == 0x00u && b1 == 0x00u && b2 == 0x00u && b3 == 0x3Cu) ||
+                (b0 == 0x3Cu && b1 == 0x00u && b2 == 0x00u && b3 == 0x00u) ||
+                (b0 == 0x00u && b1 == 0x3Cu && b2 == 0x00u) ||
+                (b0 == 0x3Cu && b1 == 0x00u && b3 == 0x00u) ||
+                (b0 == 0x4Cu && b1 == 0x6Fu && b2 == 0xA7u && b3 == 0x94u)) {
+                return st.err_at(XmlErrorCode::UnsupportedEncoding, 0u);
+            }
+        }
+        if (win.size() >= 2u) {
+            const u8 b0 = as<u8>(win[0]);
+            const u8 b1 = as<u8>(win[1]);
+            if ((b0 == 0xFEu && b1 == 0xFFu) || (b0 == 0xFFu && b1 == 0xFEu)) {
+                return st.err_at(XmlErrorCode::UnsupportedEncoding, 0u);
+            }
+        }
         if (win.size() >= 3u &&
             as<u8>(win[0]) == 0xEFu && as<u8>(win[1]) == 0xBBu && as<u8>(win[2]) == 0xBFu) {
             if (!st.options.allow_utf8_bom) {
                 return st.err_at(XmlErrorCode::InvalidSyntax, 0u);
             }
+            st.had_utf8_bom = true;
             st.pos = 3u;
         }
     }
@@ -634,22 +824,15 @@ Result<XmlEvent, XmlError> XmlReader::next() {
                 if (c_body.find("--") != kInvalidIndex || (!c_body.empty() && c_body[c_body.size() - 1u] == '-')) {
                     return st.err_at(XmlErrorCode::InvalidSyntax, st.pos + 4u);
                 }
-                for (usize k = 0u; k < c_body.size(); ++k) {
-                    const u8 b = as<u8>(c_body[k]);
-                    if (b < 0x20u && b != 0x09u && b != 0x0Au && b != 0x0Du) {
-                        return st.err_at(XmlErrorCode::InvalidSyntax, st.pos + 4u + k);
-                    }
-                }
-                if (st.options.validate_utf8 && !utf8_validate(c_body)) {
-                    return st.err_at(XmlErrorCode::InvalidUtf8, st.pos + 4u);
-                }
+                const auto norm_c = st.validate_and_normalize_raw(st.pos + 4u, c_body, st.options.preserve_comments);
+                if (norm_c.is_err()) return norm_c.error();
                 st.pos = c_end + 3u;
                 if (!st.options.preserve_comments) {
                     continue;
                 }
                 XmlEvent ev{};
                 ev.kind = EventKind::Comment;
-                ev.text = st.in_memory ? c_body : copy_to_arena(st.event_arena, c_body);
+                ev.text = norm_c.value();
                 ev.depth = as<u32>(st.open_elems.size());
                 ev.offset = st.abs_offset(ev_rel_off);
                 return ev;
@@ -669,37 +852,12 @@ Result<XmlEvent, XmlError> XmlReader::next() {
                 }
                 const usize cd_end = *end_cd.value();
                 const StringRef cd_body = st.active_window().substr(st.pos + 9u, cd_end - (st.pos + 9u));
-                if (st.options.validate_utf8 && !utf8_validate(cd_body)) {
-                    return st.err_at(XmlErrorCode::InvalidUtf8, st.pos + 9u);
-                }
-                bool has_cr = false;
-                for (usize k = 0u; k < cd_body.size(); ++k) {
-                    const u8 b = as<u8>(cd_body[k]);
-                    if (b < 0x20u && b != 0x09u && b != 0x0Au && b != 0x0Du) {
-                        return st.err_at(XmlErrorCode::InvalidSyntax, st.pos + 9u + k);
-                    }
-                    if (b == 0x0Du) has_cr = true;
-                }
-                StringRef out_cd = cd_body;
-                if (has_cr) {
-                    char* buf = st.event_arena.alloc_array<char>(cd_body.size());
-                    usize n = 0u;
-                    for (usize k = 0u; k < cd_body.size(); ++k) {
-                        if (cd_body[k] == '\r') {
-                            if (k + 1u < cd_body.size() && cd_body[k + 1u] == '\n') ++k;
-                            buf[n++] = '\n';
-                        } else {
-                            buf[n++] = cd_body[k];
-                        }
-                    }
-                    out_cd = StringRef(buf, n);
-                } else if (!st.in_memory) {
-                    out_cd = copy_to_arena(st.event_arena, cd_body);
-                }
+                const auto norm_cd = st.validate_and_normalize_raw(st.pos + 9u, cd_body, true);
+                if (norm_cd.is_err()) return norm_cd.error();
                 st.pos = cd_end + 3u;
                 XmlEvent ev{};
                 ev.kind = EventKind::CData;
-                ev.text = out_cd;
+                ev.text = norm_cd.value();
                 ev.depth = as<u32>(st.open_elems.size());
                 ev.offset = st.abs_offset(ev_rel_off);
                 return ev;
@@ -709,12 +867,38 @@ Result<XmlEvent, XmlError> XmlReader::next() {
                 if (!st.options.allow_doctype || st.saw_root) {
                     return st.err_at(XmlErrorCode::DoctypeDisallowed, st.pos);
                 }
-                // Skip balanced DOCTYPE (rejecting any <!ENTITY inside internal subset to prevent Billion Laughs).
+                if (win9.size() - st.pos >= 10u && !is_xml_ws(win9[st.pos + 9u])) {
+                    return st.err_at(XmlErrorCode::InvalidSyntax, st.pos + 9u);
+                }
+                // Skip balanced entity-free DOCTYPE (`<!DOCTYPE Name S? ('[' intSubset ']' S?)? '>'`),
+                // rejecting <!ENTITY, SYSTEM/PUBLIC external subsets, conditional sections `<![`, and `%pe;`.
                 usize i = st.pos + 9u;
-                u32 bracket_depth = 0u;
-                char quote = '\0';
                 for (;;) {
                     const auto av = st.ensure_avail((i - st.pos) + 8u);
+                    if (av.is_err()) return av.error();
+                    const StringRef w = st.active_window();
+                    if (i >= w.size() || !is_xml_ws(w[i])) break;
+                    ++i;
+                }
+                const usize dt_name_start = i;
+                for (;;) {
+                    const auto av = st.ensure_avail((i - st.pos) + 8u);
+                    if (av.is_err()) return av.error();
+                    const StringRef w = st.active_window();
+                    if (i >= w.size() || is_xml_ws(w[i]) || w[i] == '[' || w[i] == '>') break;
+                    ++i;
+                }
+                const StringRef dt_name = st.active_window().substr(dt_name_start, i - dt_name_start);
+                if (!validate_xml_name(dt_name, st.options.resolve_namespaces, st.ascii_only)) {
+                    return st.err_at(XmlErrorCode::InvalidName, dt_name_start);
+                }
+
+                u32 bracket_depth = 0u;
+                bool saw_subset = false;
+                bool after_subset = false;
+                char quote = '\0';
+                for (;;) {
+                    const auto av = st.ensure_avail((i - st.pos) + 12u);
                     if (av.is_err()) return av.error();
                     const StringRef w = st.active_window();
                     if (i >= w.size()) {
@@ -726,12 +910,63 @@ Result<XmlEvent, XmlError> XmlReader::next() {
                         ++i;
                         continue;
                     }
+                    if (after_subset) {
+                        if (is_xml_ws(ch)) {
+                            ++i;
+                            continue;
+                        }
+                        if (ch == '>') {
+                            st.pos = i + 1u;
+                            break;
+                        }
+                        return st.err_at(XmlErrorCode::InvalidSyntax, i);
+                    }
+                    if (w.size() - i >= 4u && w.substr(i, 4u) == "<!--") {
+                        const auto ec = st.find_sub("-->", i + 4u);
+                        if (ec.is_err()) return ec.error();
+                        if (!ec.value().has_value()) return st.err_at(XmlErrorCode::UnexpectedEof, i);
+                        const usize ce = *ec.value();
+                        const StringRef cb = st.active_window().substr(i + 4u, ce - (i + 4u));
+                        if (cb.find("--") != kInvalidIndex || (!cb.empty() && cb[cb.size() - 1u] == '-')) {
+                            return st.err_at(XmlErrorCode::InvalidSyntax, i + 4u);
+                        }
+                        const auto nc = st.validate_and_normalize_raw(i + 4u, cb, false);
+                        if (nc.is_err()) return nc.error();
+                        i = ce + 3u;
+                        continue;
+                    }
+                    if (w.size() - i >= 2u && w.substr(i, 2u) == "<?") {
+                        const auto ep = st.find_sub("?>", i + 2u);
+                        if (ep.is_err()) return ep.error();
+                        if (!ep.value().has_value()) return st.err_at(XmlErrorCode::UnexpectedEof, i);
+                        const usize pe = *ep.value();
+                        const StringRef pinner = st.active_window().substr(i + 2u, pe - (i + 2u));
+                        usize pt = 0u;
+                        while (pt < pinner.size() && !is_xml_ws(pinner[pt])) ++pt;
+                        const StringRef ptarget = pinner.substr(0u, pt);
+                        if (ptarget.equals_ignore_ascii_case("xml") ||
+                            !validate_xml_name(ptarget, st.options.resolve_namespaces, st.ascii_only) ||
+                            (st.options.resolve_namespaces && ptarget.find(':') != kInvalidIndex)) {
+                            return st.err_at(XmlErrorCode::InvalidName, i + 2u);
+                        }
+                        const auto np = st.validate_and_normalize_raw(i + 2u, pinner, false);
+                        if (np.is_err()) return np.error();
+                        i = pe + 2u;
+                        continue;
+                    }
+                    if (w.size() - i >= 3u && w.substr(i, 3u) == "<![") {
+                        return st.err_at(XmlErrorCode::InvalidSyntax, i);
+                    }
                     if (ch == '"' || ch == '\'') {
                         quote = ch;
                         ++i;
                         continue;
                     }
                     if (ch == '[') {
+                        if (bracket_depth == 0u && saw_subset) {
+                            return st.err_at(XmlErrorCode::InvalidSyntax, i);
+                        }
+                        saw_subset = true;
                         ++bracket_depth;
                         ++i;
                         continue;
@@ -739,10 +974,16 @@ Result<XmlEvent, XmlError> XmlReader::next() {
                     if (ch == ']') {
                         if (bracket_depth == 0u) return st.err_at(XmlErrorCode::InvalidSyntax, i);
                         --bracket_depth;
+                        if (bracket_depth == 0u) after_subset = true;
                         ++i;
                         continue;
                     }
-                    if (w.size() - i >= 8u && w.substr(i, 8u) == "<!ENTITY") {
+                    if (ch == '%' || (w.size() - i >= 8u && w.substr(i, 8u) == "<!ENTITY")) {
+                        return st.err_at(XmlErrorCode::DoctypeDisallowed, i);
+                    }
+                    if (bracket_depth == 0u &&
+                        ((w.size() - i >= 6u && (w.substr(i, 6u) == "SYSTEM" || w.substr(i, 6u) == "PUBLIC") &&
+                          (i + 6u >= w.size() || is_xml_ws(w[i + 6u]))))) {
                         return st.err_at(XmlErrorCode::DoctypeDisallowed, i);
                     }
                     if (ch == '>' && bracket_depth == 0u) {
@@ -771,31 +1012,36 @@ Result<XmlEvent, XmlError> XmlReader::next() {
                 ++t_end;
             }
             const StringRef target = inner.substr(0u, t_end);
-            if (!validate_xml_name(target, true)) {
+            if (!validate_xml_name(target, st.options.resolve_namespaces, st.ascii_only) ||
+                (st.options.resolve_namespaces && target.find(':') != kInvalidIndex)) {
                 return st.err_at(XmlErrorCode::InvalidName, st.pos + 2u);
             }
             usize d_start = t_end;
             while (d_start < inner.size() && is_xml_ws(inner[d_start])) {
                 ++d_start;
             }
-            if (t_end < inner.size() && d_start == t_end) {
+            const bool had_ws_after_target = (d_start > t_end);
+            if (t_end < inner.size() && !had_ws_after_target) {
                 return st.err_at(XmlErrorCode::InvalidSyntax, st.pos + 2u + t_end);
             }
             const StringRef data = inner.substr(d_start);
-            if (st.options.validate_utf8 && !utf8_validate(data)) {
-                return st.err_at(XmlErrorCode::InvalidUtf8, st.pos + 2u + d_start);
-            }
 
             if (target.equals_ignore_ascii_case("xml")) {
                 if (target != "xml" || !was_allow_xml_decl) {
                     return st.err_at(XmlErrorCode::InvalidSyntax, st.pos);
                 }
-                if (data.find("version") == kInvalidIndex) {
-                    return st.err_at(XmlErrorCode::InvalidSyntax, st.pos);
+                const XmlErrorCode decl_rc = validate_xml_declaration_data(
+                    data, had_ws_after_target, st.had_utf8_bom, st.ascii_only);
+                if (decl_rc != XmlErrorCode::Ok) {
+                    return st.err_at(decl_rc, st.pos);
                 }
                 st.pos = pi_end + 2u;
                 continue;
             }
+
+            const auto norm_pi = st.validate_and_normalize_raw(
+                st.pos + 2u + d_start, data, st.options.preserve_processing_instructions);
+            if (norm_pi.is_err()) return norm_pi.error();
 
             st.pos = pi_end + 2u;
             if (!st.options.preserve_processing_instructions) {
@@ -805,7 +1051,7 @@ Result<XmlEvent, XmlError> XmlReader::next() {
             ev.kind = EventKind::ProcessingInstruction;
             ev.qname = st.in_memory ? target : copy_to_arena(st.event_arena, target);
             ev.local_name = ev.qname;
-            ev.text = st.in_memory ? data : copy_to_arena(st.event_arena, data);
+            ev.text = norm_pi.value();
             ev.depth = as<u32>(st.open_elems.size());
             ev.offset = st.abs_offset(ev_rel_off);
             return ev;
@@ -875,7 +1121,7 @@ Result<XmlEvent, XmlError> XmlReader::next() {
             ++cur;
         }
         const StringRef elem_qname_raw = win.substr(name_start, cur - name_start);
-        if (!validate_xml_name(elem_qname_raw, st.options.resolve_namespaces)) {
+        if (!validate_xml_name(elem_qname_raw, st.options.resolve_namespaces, st.ascii_only)) {
             return st.err_at(XmlErrorCode::InvalidName, name_start);
         }
 
@@ -908,7 +1154,7 @@ Result<XmlEvent, XmlError> XmlReader::next() {
                 ++cur;
             }
             const StringRef attr_qname_raw = win.substr(an_start, cur - an_start);
-            if (!validate_xml_name(attr_qname_raw, st.options.resolve_namespaces)) {
+            if (!validate_xml_name(attr_qname_raw, st.options.resolve_namespaces, st.ascii_only)) {
                 return st.err_at(XmlErrorCode::InvalidName, an_start);
             }
 

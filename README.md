@@ -18,6 +18,7 @@ Fast, strict XML 1.0 + XML Namespaces C++20 streaming pull parser (`XmlReader`),
   - `XmlReader`: zero-copy `StringRef` and `O(1)`-memory chunked stream StAX pull parser with `read_inner_xml` and `skip_element`.
   - `Document` / `parse_into(Arena&, ...)` + `NodeView`: contiguous `keel::Arena` storage with safe absent-node chaining (`doc.root().child_ns("DAV:", "prop").child_ns("DAV:", "getcontentlength").u64_or(0)`).
   - `Node` + `XmlWriter`: owned mutable DOM (`clone`, `from_view`) and streaming serializer targeting `String&` or custom `XmlStreamSink` callbacks with atomic file writes (`write_file_atomic`).
+- **Reference-verified W3C XML 1.0 (5th Edition) + Namespaces 1.0 conformance**: differential CTest suite (`tests/verify_reference.py`, 2,300+ curated & fuzzed cases against C Expat across full-buffer, 3-byte streaming, and `XmlWriter` round-trips) plus full official W3C `xmlconf` (`xmlts20130923`) verification (`python tests/verify_reference.py <path/to/test_xml> --w3c-xmlconf`).
 
 ## Building & Running Tests
 

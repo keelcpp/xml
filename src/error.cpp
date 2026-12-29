@@ -27,6 +27,8 @@ StringRef error_message(XmlErrorCode code) noexcept {
         return "invalid XML character reference";
     case XmlErrorCode::InvalidUtf8:
         return "invalid UTF-8 byte sequence";
+    case XmlErrorCode::UnsupportedEncoding:
+        return "unsupported non-UTF-8 XML encoding";
     case XmlErrorCode::DoctypeDisallowed:
         return "DOCTYPE and ENTITY declarations are disallowed";
     case XmlErrorCode::MaxDepthExceeded:

@@ -46,6 +46,11 @@ struct ParseOptions {
         opts.preserve_whitespace = true;
         return opts;
     }
+
+    // Full W3C Infoset preservation mode (retains all whitespace, comments, PIs, and resolves namespaces).
+    [[nodiscard]] static constexpr ParseOptions lossless() noexcept {
+        return preserve_all();
+    }
 };
 
 struct WriteOptions {

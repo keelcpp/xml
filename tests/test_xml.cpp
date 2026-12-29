@@ -377,11 +377,361 @@ void test_security_and_malformed_rejections() {
         TEST_CHECK(err_res.error().line == 3u && err_res.error().column == 5u);
         TEST_CHECK(err_res.error().format().as_ref().contains("line 3, column 5"));
     }
+
+    // 5. Strict W3C XML 1.0 5e & Namespaces 1.0 edge cases
+    TEST_CHECK(parse("<a:1 xmlns:a=\"urn:x\"/>").error().code == XmlErrorCode::InvalidName);
+    TEST_CHECK(parse("<a text=\"&#X41;\"/>").error().code == XmlErrorCode::InvalidCharRef);
+    TEST_CHECK(parse("<a>&#0000000000000000000000000000065;</a>").value().root().text() == "A");
+    TEST_CHECK(parse("<a>&#x00000000000000000000000041;</a>").value().root().text() == "A");
+    TEST_CHECK(parse("<?a:b data?><a/>").error().code == XmlErrorCode::InvalidName);
+    TEST_CHECK(parse("<?xml version=\"1.0\"encoding=\"UTF-8\"?><a/>").error().code == XmlErrorCode::InvalidSyntax);
+    TEST_CHECK(parse("<?xml version=\"2.0\"?><a/>").error().code == XmlErrorCode::InvalidSyntax);
+    TEST_CHECK(parse("<?xml version=\"1.0\" standalone=\"YES\"?><a/>").error().code == XmlErrorCode::InvalidSyntax);
+    TEST_CHECK(parse("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a/>").error().code ==
+               XmlErrorCode::UnsupportedEncoding);
+    TEST_CHECK(parse(StringRef("\xFF\xFE<\x00a\x00/\x00>\x00", 10u)).error().code ==
+               XmlErrorCode::UnsupportedEncoding);
+    TEST_CHECK(parse("<!-- \xEF\xBF\xBE --><a/>", ParseOptions::lossless()).error().code ==
+               XmlErrorCode::InvalidSyntax);
+    TEST_CHECK(parse("<a><![CDATA[\xEF\xBF\xBF]]></a>").error().code == XmlErrorCode::InvalidSyntax);
+    TEST_CHECK(parse("<?pi \xEF\xBF\xBE?><a/>", ParseOptions::lossless()).error().code ==
+               XmlErrorCode::InvalidSyntax);
+}
+
+void append_u16_le(keel::Array<keel::u8>& out, keel::u16 v) {
+    out.push_back(keel::as<keel::u8>(v & 0xFFu));
+    out.push_back(keel::as<keel::u8>((v >> 8u) & 0xFFu));
+}
+
+void append_u32_le(keel::Array<keel::u8>& out, keel::u32 v) {
+    out.push_back(keel::as<keel::u8>(v & 0xFFu));
+    out.push_back(keel::as<keel::u8>((v >> 8u) & 0xFFu));
+    out.push_back(keel::as<keel::u8>((v >> 16u) & 0xFFu));
+    out.push_back(keel::as<keel::u8>((v >> 24u) & 0xFFu));
+}
+
+[[nodiscard]] keel::u32 read_u32_le(const keel::u8* p) noexcept {
+    return keel::as<keel::u32>(p[0]) |
+           (keel::as<keel::u32>(p[1]) << 8u) |
+           (keel::as<keel::u32>(p[2]) << 16u) |
+           (keel::as<keel::u32>(p[3]) << 24u);
+}
+
+void append_jclark_escaped(keel::String& out, keel::StringRef s) {
+    for (keel::usize i = 0u; i < s.size(); ++i) {
+        switch (s[i]) {
+        case '&':  out.append("&amp;");  break;
+        case '<':  out.append("&lt;");   break;
+        case '>':  out.append("&gt;");   break;
+        case '"':  out.append("&quot;"); break;
+        case '\t': out.append("&#9;");   break;
+        case '\n': out.append("&#10;");  break;
+        case '\r': out.append("&#13;");  break;
+        default:   out.push_back(s[i]);  break;
+        }
+    }
+}
+
+void append_infoset_escaped(keel::String& out, keel::StringRef s) {
+    static constexpr char kHex[16] = {
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+    };
+    for (keel::usize i = 0u; i < s.size(); ++i) {
+        const keel::u8 b = keel::as<keel::u8>(s[i]);
+        if (b == '\\') {
+            out.append("\\\\");
+        } else if (b < 0x20u || b == 0x7Fu || b == '=') {
+            out.append("\\x");
+            out.push_back(kHex[(b >> 4u) & 0xFu]);
+            out.push_back(kHex[b & 0xFu]);
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+}
+
+struct KvPair {
+    keel::String ns;
+    keel::String name;
+    keel::String val;
+};
+
+void sort_kv_by_name(keel::MutArrayRef<KvPair> arr) {
+    for (keel::usize i = 1u; i < arr.size(); ++i) {
+        KvPair cur = keel::move(arr[i]);
+        keel::usize j = i;
+        while (j > 0u && cur.name.as_ref() < arr[j - 1u].name.as_ref()) {
+            arr[j] = keel::move(arr[j - 1u]);
+            --j;
+        }
+        arr[j] = keel::move(cur);
+    }
+}
+
+void sort_kv_by_ns_name(keel::MutArrayRef<KvPair> arr) {
+    for (keel::usize i = 1u; i < arr.size(); ++i) {
+        KvPair cur = keel::move(arr[i]);
+        keel::usize j = i;
+        while (j > 0u &&
+               ((cur.ns.as_ref() < arr[j - 1u].ns.as_ref()) ||
+                (cur.ns.as_ref() == arr[j - 1u].ns.as_ref() &&
+                 cur.name.as_ref() < arr[j - 1u].name.as_ref()))) {
+            arr[j] = keel::move(arr[j - 1u]);
+            --j;
+        }
+        arr[j] = keel::move(cur);
+    }
+}
+
+[[nodiscard]] keel::Result<void, keel::xml::XmlError> collect_reader_dumps(
+    keel::xml::XmlReader& reader,
+    bool resolve_ns,
+    bool include_root_only,
+    keel::String& out_jclark,
+    keel::String& out_infoset
+) {
+    using namespace keel;
+    using namespace keel::xml;
+
+    out_jclark.clear();
+    out_infoset.clear();
+    String pending_text;
+    bool in_root = false;
+
+    auto flush_text = [&]() {
+        if (!pending_text.empty()) {
+            out_infoset.append("T:");
+            append_infoset_escaped(out_infoset, pending_text.as_ref());
+            out_infoset.push_back('\n');
+            pending_text.clear();
+        }
+    };
+
+    for (;;) {
+        const auto ev_res = reader.next();
+        if (ev_res.is_err()) return ev_res.error();
+        const XmlEvent& ev = ev_res.value();
+        if (ev.kind == EventKind::Eof) {
+            flush_text();
+            return {};
+        }
+
+        if (ev.kind == EventKind::Text || ev.kind == EventKind::CData) {
+            append_jclark_escaped(out_jclark, ev.text);
+            pending_text.append(ev.text);
+            continue;
+        }
+
+        flush_text();
+
+        if (ev.kind == EventKind::StartElement) {
+            in_root = true;
+            out_jclark.push_back('<');
+            out_jclark.append(ev.qname);
+
+            Array<KvPair> raw_all;
+            for (usize i = 0u; i < ev.ns_decls.size(); ++i) {
+                KvPair kv{};
+                kv.name.assign(ev.ns_decls[i].qname);
+                kv.val.assign(ev.ns_decls[i].value);
+                raw_all.push_back(keel::move(kv));
+            }
+            for (usize i = 0u; i < ev.attrs.size(); ++i) {
+                KvPair kv{};
+                kv.name.assign(ev.attrs[i].qname);
+                kv.val.assign(ev.attrs[i].value);
+                raw_all.push_back(keel::move(kv));
+            }
+            sort_kv_by_name(raw_all.as_mut_ref());
+            for (usize i = 0u; i < raw_all.size(); ++i) {
+                out_jclark.push_back(' ');
+                out_jclark.append(raw_all[i].name.as_ref());
+                out_jclark.append("=\"");
+                append_jclark_escaped(out_jclark, raw_all[i].val.as_ref());
+                out_jclark.push_back('"');
+            }
+            out_jclark.push_back('>');
+
+            out_infoset.append("S:");
+            append_infoset_escaped(out_infoset, resolve_ns ? ev.namespace_uri : StringRef{});
+            out_infoset.push_back('\t');
+            append_infoset_escaped(out_infoset, resolve_ns ? ev.local_name : ev.qname);
+
+            Array<KvPair> exp_attrs;
+            for (usize i = 0u; i < ev.attrs.size(); ++i) {
+                KvPair kv{};
+                kv.ns.assign(resolve_ns ? ev.attrs[i].namespace_uri : StringRef{});
+                kv.name.assign(resolve_ns ? ev.attrs[i].local_name : ev.attrs[i].qname);
+                kv.val.assign(ev.attrs[i].value);
+                exp_attrs.push_back(keel::move(kv));
+            }
+            sort_kv_by_ns_name(exp_attrs.as_mut_ref());
+            for (usize i = 0u; i < exp_attrs.size(); ++i) {
+                out_infoset.push_back('\t');
+                append_infoset_escaped(out_infoset, exp_attrs[i].ns.as_ref());
+                out_infoset.push_back('\t');
+                append_infoset_escaped(out_infoset, exp_attrs[i].name.as_ref());
+                out_infoset.push_back('=');
+                append_infoset_escaped(out_infoset, exp_attrs[i].val.as_ref());
+            }
+            out_infoset.push_back('\n');
+            continue;
+        }
+
+        if (ev.kind == EventKind::EndElement) {
+            out_jclark.append("</");
+            out_jclark.append(ev.qname);
+            out_jclark.push_back('>');
+
+            out_infoset.append("E:");
+            append_infoset_escaped(out_infoset, resolve_ns ? ev.namespace_uri : StringRef{});
+            out_infoset.push_back('\t');
+            append_infoset_escaped(out_infoset, resolve_ns ? ev.local_name : ev.qname);
+            out_infoset.push_back('\n');
+            if (ev.depth == 0u) in_root = false;
+            continue;
+        }
+
+        if (ev.kind == EventKind::ProcessingInstruction) {
+            out_jclark.append("<?");
+            out_jclark.append(ev.qname);
+            out_jclark.push_back(' ');
+            out_jclark.append(ev.text);
+            out_jclark.append("?>");
+
+            if (!include_root_only || in_root) {
+                out_infoset.append("P:");
+                append_infoset_escaped(out_infoset, ev.qname);
+                out_infoset.push_back('\t');
+                append_infoset_escaped(out_infoset, ev.text);
+                out_infoset.push_back('\n');
+            }
+            continue;
+        }
+
+        if (ev.kind == EventKind::Comment) {
+            if (!include_root_only || in_root) {
+                out_infoset.append("C:");
+                append_infoset_escaped(out_infoset, ev.text);
+                out_infoset.push_back('\n');
+            }
+            continue;
+        }
+    }
+}
+
+keel::i32 run_batch_verify(keel::StringRef in_path, keel::StringRef out_path) {
+    using namespace keel;
+    using namespace keel::xml;
+
+    LeakCheckScope leak_check;
+    const auto in_res = fs_read_file(in_path);
+    if (in_res.is_err()) return 2;
+    const Array<u8>& buf = in_res.value();
+    if (buf.size() < 4u) return 3;
+
+    const u32 count = read_u32_le(buf.data());
+    usize pos = 4u;
+
+    Array<u8> out_bytes;
+    out_bytes.reserve(buf.size() * 2u + 64u);
+    append_u32_le(out_bytes, count);
+
+    String jclark_mem;
+    String infoset_mem;
+    String jclark_stream;
+    String infoset_stream;
+    String root_only_mem;
+    String jclark_rt;
+    String infoset_rt;
+
+    for (u32 idx = 0u; idx < count; ++idx) {
+        if (pos + 5u > buf.size()) return 4;
+        const u8 flags = buf[pos];
+        const u32 blen = read_u32_le(buf.data() + pos + 1u);
+        pos += 5u;
+        if (pos + blen > buf.size()) return 5;
+
+        const StringRef xml_in(reinterpret_cast<const char*>(buf.data() + pos), blen);
+        pos += blen;
+
+        const bool resolve_ns = (flags & 1u) != 0u;
+        const bool allow_dt   = (flags & 2u) != 0u;
+        const bool check_rt   = (flags & 4u) != 0u;
+
+        ParseOptions opts = ParseOptions::lossless();
+        opts.resolve_namespaces = resolve_ns;
+        opts.allow_doctype = allow_dt;
+
+        XmlReader r_mem(xml_in, opts);
+        const auto mem_res = collect_reader_dumps(r_mem, resolve_ns, false, jclark_mem, infoset_mem);
+        const u16 err_code = mem_res.is_ok() ? 0u : as<u16>(mem_res.error().code);
+        bool consistent = true;
+
+        if (check_rt) {
+            // 1. 3-byte chunked streaming XmlReader MUST agree on ok/err AND produce identical Infoset + C14N!
+            usize s_off = 0u;
+            auto pull_3 = [&](MutByteRef dst) -> Result<usize> {
+                if (s_off >= xml_in.size()) return usize{0u};
+                const usize rem = xml_in.size() - s_off;
+                usize take = rem < 3u ? rem : 3u;
+                if (take > dst.size()) take = dst.size();
+                mem_copy(dst.data(), xml_in.data() + s_off, take);
+                s_off += take;
+                return take;
+            };
+            XmlReader r_stream{XmlReadSource{pull_3}, opts};
+            const auto st_res = collect_reader_dumps(r_stream, resolve_ns, false, jclark_stream, infoset_stream);
+            if (st_res.is_ok() != mem_res.is_ok()) {
+                consistent = false;
+            } else if (mem_res.is_ok() &&
+                       (infoset_stream.as_ref() != infoset_mem.as_ref() ||
+                        jclark_stream.as_ref() != jclark_mem.as_ref())) {
+                consistent = false;
+            }
+
+            // 2. Document DOM `parse()` MUST agree on ok/err, and when ok, `to_string` -> `parse` MUST round-trip!
+            const auto doc_res = parse(xml_in, opts);
+            if (doc_res.is_ok() != mem_res.is_ok()) {
+                consistent = false;
+            } else if (doc_res.is_ok() && resolve_ns) {
+                XmlReader r_root_mem(xml_in, opts);
+                String dummy_jc;
+                const auto ro_res = collect_reader_dumps(r_root_mem, resolve_ns, true, dummy_jc, root_only_mem);
+                const String serialized = to_string(doc_res.value().root(), WriteOptions::compact());
+                XmlReader r_rt(serialized.as_ref(), opts);
+                const auto rt_res = collect_reader_dumps(r_rt, resolve_ns, true, jclark_rt, infoset_rt);
+                if (ro_res.is_err() || rt_res.is_err() || infoset_rt.as_ref() != root_only_mem.as_ref()) {
+                    consistent = false;
+                }
+            }
+        }
+
+        append_u16_le(out_bytes, err_code);
+        out_bytes.push_back(consistent ? 1u : 0u);
+        if (mem_res.is_ok()) {
+            append_u32_le(out_bytes, as<u32>(jclark_mem.size()));
+            out_bytes.append(ByteRef(reinterpret_cast<const u8*>(jclark_mem.data()), jclark_mem.size()));
+            append_u32_le(out_bytes, as<u32>(infoset_mem.size()));
+            out_bytes.append(ByteRef(reinterpret_cast<const u8*>(infoset_mem.data()), infoset_mem.size()));
+        } else {
+            append_u32_le(out_bytes, 0u);
+            append_u32_le(out_bytes, 0u);
+        }
+    }
+
+    if (fs_write_file(out_path, out_bytes.as_ref()).is_err()) return 6;
+    return 0;
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) { // keel-lint: ignore
+    if (argc == 4 && keel::StringRef(argv[1]) == "--batch-verify") {
+        return run_batch_verify(keel::StringRef(argv[2]), keel::StringRef(argv[3]));
+    }
+
     {
         keel::LeakCheckScope leak_check;
         test_basic_dom_and_absent_chaining();

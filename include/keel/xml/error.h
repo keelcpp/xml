@@ -18,6 +18,7 @@ enum class XmlErrorCode : u16 {
     InvalidEntity,
     InvalidCharRef,
     InvalidUtf8,
+    UnsupportedEncoding,
     DoctypeDisallowed,
     MaxDepthExceeded,
     MaxAttributesExceeded,

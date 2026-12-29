@@ -146,4 +146,14 @@ if(KEEL_XML_BUILD_TESTS)
             "-DCMAKE_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckHeaderPurity.cmake"
     )
+
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(
+            NAME test_verify_reference
+            COMMAND ${Python3_EXECUTABLE}
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_reference.py"
+                "$<TARGET_FILE:test_xml>"
+        )
+    endif()
 endif()
